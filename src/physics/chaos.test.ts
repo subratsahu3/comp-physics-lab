@@ -4,6 +4,7 @@ import {
   computeDoublePendulumEnergy,
   computeLogisticBifurcation,
   createInitialChaosState,
+  detectPoincareCrossing,
   euclideanNormDiff,
   sanitizeChaosParams,
   stepChaosState,
@@ -107,5 +108,64 @@ describe('Chaotic Systems Solver (src/physics/chaos.ts)', () => {
     expect(dirty.lorenz.sigma).toBe(10);
     expect(dirty.lorenz.rho).toBeGreaterThan(0);
     expect(dirty.lorenz.beta).toBeCloseTo(8 / 3, 4);
+  });
+
+  it('detects Poincaré section crossings for Lorenz (z = ρ - 1) and Double Pendulum (θ₂ = 0, ω₂ > 0)', () => {
+    const lorenzCross = detectPoincareCrossing(
+      'lorenz',
+      [2, 4, 26.5],
+      [4, 8, 27.5],
+      1.25,
+      DEFAULT_CHAOS_PARAMS,
+    );
+    expect(lorenzCross).not.toBeNull();
+    expect(lorenzCross!.u).toBeCloseTo(3, 6);
+    expect(lorenzCross!.v).toBeCloseTo(6, 6);
+
+    // Downward crossing should not trigger upward Poincaré section
+    const lorenzDown = detectPoincareCrossing(
+      'lorenz',
+      [4, 8, 27.5],
+      [2, 4, 26.5],
+      1.3,
+      DEFAULT_CHAOS_PARAMS,
+    );
+    expect(lorenzDown).toBeNull();
+
+    // Integrate Lorenz and verify Poincaré points accumulate
+    let lorenzState = createInitialChaosState(DEFAULT_CHAOS_PARAMS);
+    for (let i = 0; i < 600; i++) {
+      lorenzState = stepChaosState(lorenzState, DEFAULT_CHAOS_PARAMS, 2);
+    }
+    expect(lorenzState.poincarePoints.length).toBeGreaterThan(5);
+    for (const pt of lorenzState.poincarePoints) {
+      expect(Number.isFinite(pt.u)).toBe(true);
+      expect(Number.isFinite(pt.v)).toBe(true);
+    }
+
+    // Double pendulum crossing at theta2 = 2π with omega2 > 0
+    const dpParams = { ...DEFAULT_CHAOS_PARAMS, system: 'double_pendulum' as const };
+    const dpCross = detectPoincareCrossing(
+      'double_pendulum',
+      [1.0, 2.0, 2 * Math.PI - 0.1, 3.5],
+      [1.2, 2.4, 2 * Math.PI + 0.1, 3.7],
+      2.0,
+      dpParams,
+    );
+    expect(dpCross).not.toBeNull();
+    expect(dpCross!.u).toBeCloseTo(1.1, 5);
+    expect(dpCross!.v).toBeCloseTo(2.2, 5);
+
+    // Integrate Double Pendulum and verify Poincaré points accumulate
+    let dpState = createInitialChaosState(dpParams);
+    for (let i = 0; i < 600; i++) {
+      dpState = stepChaosState(dpState, dpParams, 3);
+    }
+    expect(dpState.poincarePoints.length).toBeGreaterThan(2);
+    for (const pt of dpState.poincarePoints) {
+      expect(pt.u).toBeGreaterThanOrEqual(-Math.PI);
+      expect(pt.u).toBeLessThanOrEqual(Math.PI);
+      expect(Number.isFinite(pt.v)).toBe(true);
+    }
   });
 });

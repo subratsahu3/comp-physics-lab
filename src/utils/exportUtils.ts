@@ -66,6 +66,13 @@ export function exportTelemetryJSON(filename: string, data: unknown): void {
   triggerDownload(blob, filename);
 }
 
+export function exportMarkdown(filename: string, markdown: string): void {
+  const blob = new Blob([markdown], {
+    type: 'text/markdown;charset=utf-8;',
+  });
+  triggerDownload(blob, filename);
+}
+
 export function exportCanvasPNG(
   canvas: HTMLCanvasElement | null,
   filename: string,

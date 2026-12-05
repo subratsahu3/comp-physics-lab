@@ -4,18 +4,25 @@ import { clampFinite, safeDiv } from './guards';
 // PART A: Live Browser Physics-Informed Neural Surrogate (PINN / MLP + Adam)
 // ============================================================================
 
-export type PinnProblemType = 'heat_conduction' | 'morse_potential';
+export type PinnProblemType =
+  | 'heat_conduction'
+  | 'transient_heat_2d'
+  | 'morse_potential';
+
+export type PinnActivation = 'tanh' | 'sin' | 'silu';
 
 export interface PinnParams {
   problem: PinnProblemType;
+  activation: PinnActivation;
   learningRate: number;
-  nonlinearity: number; // alpha in k(u) = 1 + alpha*u, or Morse stiffness a
-  sourceStrength: number; // Q0 in heat source, or De in Morse potential
+  nonlinearity: number; // alpha in k(u) = 1 + alpha*u, diffusivity scale in 2D heat, or Morse stiffness a
+  sourceStrength: number; // Q0 in heat source, amplitude in 2D heat, or De in Morse potential
   pdeWeight: number; // lambda_PDE relative to BC/Data loss
 }
 
 export const DEFAULT_PINN_PARAMS: PinnParams = {
   problem: 'heat_conduction',
+  activation: 'tanh',
   learningRate: 0.008,
   nonlinearity: 1.2,
   sourceStrength: 6.0,
@@ -36,6 +43,18 @@ export interface PinnEvaluation {
   residual: Float64Array;
 }
 
+export interface PinnHeatmapEvaluation {
+  nx: number;
+  nt: number;
+  xCoords: Float64Array;
+  tCoords: Float64Array;
+  predicted: Float64Array;
+  exact: Float64Array;
+  absError: Float64Array;
+  maxVal: number;
+  mse: number;
+}
+
 export interface MlpLayer {
   inDim: number;
   outDim: number;
@@ -49,6 +68,7 @@ export interface MlpLayer {
 
 export interface PinnState {
   problem: PinnProblemType;
+  activation: PinnActivation;
   epoch: number;
   layers: MlpLayer[];
   lossHistory: PinnLossPoint[];
@@ -91,9 +111,44 @@ function createLayer(
   };
 }
 
+const SIREN_OMEGA = 1.5;
+
+export function activateScalar(z: number, activation: PinnActivation): number {
+  const cz = clampFinite(z, -40, 40, 0);
+  if (activation === 'sin') {
+    return Math.sin(SIREN_OMEGA * cz);
+  }
+  if (activation === 'silu') {
+    const sig = 1 / (1 + Math.exp(-cz));
+    return cz * sig;
+  }
+  return Math.tanh(cz);
+}
+
+export function activateDeriv(
+  z: number,
+  a: number,
+  activation: PinnActivation,
+): number {
+  const cz = clampFinite(z, -40, 40, 0);
+  if (activation === 'sin') {
+    return SIREN_OMEGA * Math.cos(SIREN_OMEGA * cz);
+  }
+  if (activation === 'silu') {
+    const sig = 1 / (1 + Math.exp(-cz));
+    return sig * (1 + cz * (1 - sig));
+  }
+  return 1 - a * a;
+}
+
 export function sanitizePinnParams(params: PinnParams): PinnParams {
+  const activation: PinnActivation =
+    params.activation === 'sin' || params.activation === 'silu'
+      ? params.activation
+      : 'tanh';
   return {
     problem: params.problem,
+    activation,
     learningRate: clampFinite(params.learningRate, 0.0005, 0.03, 0.008),
     nonlinearity: clampFinite(params.nonlinearity, 0.1, 3.0, 1.2),
     sourceStrength: clampFinite(params.sourceStrength, 0.5, 12.0, 6.0),
@@ -107,15 +162,17 @@ export function createPinnState(
 ): PinnState {
   const params = sanitizePinnParams(rawParams);
   const rng = mulberry32(seed);
-  // 1 -> 24 -> 24 -> 1 smooth tanh MLP
+  const inDim = params.problem === 'transient_heat_2d' ? 2 : 1;
+  // inDim -> 24 -> 24 -> 1 smooth MLP
   const layers = [
-    createLayer(1, 24, rng),
+    createLayer(inDim, 24, rng),
     createLayer(24, 24, rng),
     createLayer(24, 1, rng),
   ];
 
   return {
     problem: params.problem,
+    activation: params.activation,
     epoch: 0,
     layers,
     lossHistory: [],
@@ -126,7 +183,7 @@ export function createPinnState(
 }
 
 interface ForwardCache {
-  a0: number;
+  a0: Float64Array;
   z1: Float64Array;
   a1: Float64Array;
   z2: Float64Array;
@@ -134,17 +191,30 @@ interface ForwardCache {
   out: number;
 }
 
-function forwardScalar(layers: readonly MlpLayer[], xInput: number): ForwardCache {
+function forwardVector(
+  layers: readonly MlpLayer[],
+  inputs: readonly number[],
+  activation: PinnActivation,
+): ForwardCache {
   const l1 = layers[0];
   const l2 = layers[1];
   const l3 = layers[2];
 
+  const a0 = new Float64Array(l1.inDim);
+  for (let i = 0; i < l1.inDim; i++) {
+    a0[i] = inputs[i] ?? 0;
+  }
+
   const z1 = new Float64Array(l1.outDim);
   const a1 = new Float64Array(l1.outDim);
   for (let j = 0; j < l1.outDim; j++) {
-    const z = l1.weights[j] * xInput + l1.biases[j];
+    let z = l1.biases[j];
+    const row = j * l1.inDim;
+    for (let i = 0; i < l1.inDim; i++) {
+      z += l1.weights[row + i] * a0[i];
+    }
     z1[j] = z;
-    a1[j] = Math.tanh(z);
+    a1[j] = activateScalar(z, activation);
   }
 
   const z2 = new Float64Array(l2.outDim);
@@ -156,7 +226,7 @@ function forwardScalar(layers: readonly MlpLayer[], xInput: number): ForwardCach
       sum += l2.weights[row + i] * a1[i];
     }
     z2[j] = sum;
-    a2[j] = Math.tanh(sum);
+    a2[j] = activateScalar(sum, activation);
   }
 
   let out = l3.biases[0];
@@ -165,7 +235,7 @@ function forwardScalar(layers: readonly MlpLayer[], xInput: number): ForwardCach
   }
 
   return {
-    a0: xInput,
+    a0,
     z1,
     a1,
     z2,
@@ -177,8 +247,18 @@ function forwardScalar(layers: readonly MlpLayer[], xInput: number): ForwardCach
 export function predictPinnScalar(
   layers: readonly MlpLayer[],
   xNorm: number,
+  activation: PinnActivation = 'tanh',
 ): number {
-  return forwardScalar(layers, xNorm).out;
+  return forwardVector(layers, [xNorm], activation).out;
+}
+
+export function predictPinn2D(
+  layers: readonly MlpLayer[],
+  xNorm: number,
+  tNorm: number,
+  activation: PinnActivation = 'tanh',
+): number {
+  return forwardVector(layers, [xNorm, tNorm], activation).out;
 }
 
 function accumulateBackward(
@@ -187,6 +267,7 @@ function accumulateBackward(
   dLossDOut: number,
   gradW: Float64Array[],
   gradB: Float64Array[],
+  activation: PinnActivation,
 ): void {
   const l1 = layers[0];
   const l2 = layers[1];
@@ -202,13 +283,10 @@ function accumulateBackward(
     dA2[i] = gOut * l3.weights[i];
   }
 
-  // Layer 2 (tanh)
-  const dZ2 = new Float64Array(l2.outDim);
+  // Layer 2
   const dA1 = new Float64Array(l2.inDim);
   for (let j = 0; j < l2.outDim; j++) {
-    const tanhVal = cache.a2[j];
-    const dz = dA2[j] * (1 - tanhVal * tanhVal);
-    dZ2[j] = dz;
+    const dz = dA2[j] * activateDeriv(cache.z2[j], cache.a2[j], activation);
     gradB[1][j] += dz;
     const row = j * l2.inDim;
     for (let i = 0; i < l2.inDim; i++) {
@@ -217,12 +295,14 @@ function accumulateBackward(
     }
   }
 
-  // Layer 1 (tanh)
+  // Layer 1
   for (let j = 0; j < l1.outDim; j++) {
-    const tanhVal = cache.a1[j];
-    const dz = dA1[j] * (1 - tanhVal * tanhVal);
+    const dz = dA1[j] * activateDeriv(cache.z1[j], cache.a1[j], activation);
     gradB[0][j] += dz;
-    gradW[0][j] += dz * cache.a0;
+    const row = j * l1.inDim;
+    for (let i = 0; i < l1.inDim; i++) {
+      gradW[0][row + i] += dz * cache.a0[i];
+    }
   }
 }
 
@@ -251,6 +331,24 @@ export function exactHeatSolution(
   return (-1 + Math.sqrt(disc)) / alpha;
 }
 
+/**
+ * Exact analytical solution for 2D Transient Heat Diffusion PDE:
+ * u_t = alpha_diff * u_xx on x in [0, 1], t in [0, 1]
+ * with u(x, 0) = A * sin(pi * x) and u(0, t) = u(1, t) = 0.
+ */
+export function exactTransientHeat2D(
+  x: number,
+  t: number,
+  alphaDiff: number,
+  amplitude = 1.0,
+): number {
+  return (
+    amplitude *
+    Math.exp(-alphaDiff * Math.PI * Math.PI * t) *
+    Math.sin(Math.PI * x)
+  );
+}
+
 export function exactMorsePotential(
   r: number,
   stiffnessA: number,
@@ -274,15 +372,20 @@ export function stepPinnTraining(
   epochs = 4,
 ): void {
   const params = sanitizePinnParams(rawParams);
-  if (state.problem !== params.problem) {
+  if (
+    state.problem !== params.problem ||
+    state.activation !== params.activation
+  ) {
     const fresh = createPinnState(params);
     state.problem = fresh.problem;
+    state.activation = fresh.activation;
     state.epoch = 0;
     state.layers = fresh.layers;
     state.lossHistory = [];
   }
 
   const layers = state.layers;
+  const activation = params.activation;
   const gradW = layers.map((l) => new Float64Array(l.weights.length));
   const gradB = layers.map((l) => new Float64Array(l.biases.length));
 
@@ -320,7 +423,7 @@ export function stepPinnTraining(
       ];
       const bcWeight = 2.0;
       for (const [xb, target] of bcPoints) {
-        const cache = forwardScalar(layers, 2 * xb - 1);
+        const cache = forwardVector(layers, [2 * xb - 1], activation);
         const err = cache.out - target;
         bcDataLoss += 0.5 * err * err;
         accumulateBackward(
@@ -329,6 +432,7 @@ export function stepPinnTraining(
           (bcWeight * err) / bcPoints.length,
           gradW,
           gradB,
+          activation,
         );
       }
 
@@ -339,9 +443,9 @@ export function stepPinnTraining(
         const xNorm = 2 * x - 1;
         const hNorm = h * dxNormScale;
 
-        const cMinus = forwardScalar(layers, xNorm - hNorm);
-        const cZero = forwardScalar(layers, xNorm);
-        const cPlus = forwardScalar(layers, xNorm + hNorm);
+        const cMinus = forwardVector(layers, [xNorm - hNorm], activation);
+        const cZero = forwardVector(layers, [xNorm], activation);
+        const cPlus = forwardVector(layers, [xNorm + hNorm], activation);
 
         const u0 = cZero.out;
         const uPlus = cPlus.out;
@@ -365,9 +469,90 @@ export function stepPinnTraining(
         const dRduMinus = -k / (h * h) + (dk * du) / h;
 
         const factor = (wPde * scaledR * scale) / nColloc;
-        accumulateBackward(layers, cZero, factor * dRdu0, gradW, gradB);
-        accumulateBackward(layers, cPlus, factor * dRduPlus, gradW, gradB);
-        accumulateBackward(layers, cMinus, factor * dRduMinus, gradW, gradB);
+        accumulateBackward(layers, cZero, factor * dRdu0, gradW, gradB, activation);
+        accumulateBackward(layers, cPlus, factor * dRduPlus, gradW, gradB, activation);
+        accumulateBackward(layers, cMinus, factor * dRduMinus, gradW, gradB, activation);
+      }
+    } else if (params.problem === 'transient_heat_2d') {
+      // 2D Transient Heat Diffusion: u_t = alpha_diff * u_xx on (x, t) in [0,1]^2
+      const alphaDiff = 0.08 * params.nonlinearity;
+      const amplitude = params.sourceStrength / 6.0;
+      const nIc = 13;
+      const nBcT = 7;
+      const icBcWeight = 2.0;
+      const totalIcBc = nIc + 2 * nBcT;
+
+      // Initial condition: u(x, 0) = A * sin(pi * x)
+      for (let i = 0; i < nIc; i++) {
+        const x = i / (nIc - 1);
+        const target = amplitude * Math.sin(Math.PI * x);
+        const cache = forwardVector(layers, [2 * x - 1, -1], activation);
+        const err = cache.out - target;
+        bcDataLoss += (0.5 * err * err) / totalIcBc;
+        accumulateBackward(
+          layers,
+          cache,
+          (icBcWeight * err) / totalIcBc,
+          gradW,
+          gradB,
+          activation,
+        );
+      }
+
+      // Dirichlet boundaries: u(0, t) = 0, u(1, t) = 0
+      for (let j = 1; j <= nBcT; j++) {
+        const t = j / nBcT;
+        const tNorm = 2 * t - 1;
+        for (const xNorm of [-1, 1]) {
+          const cache = forwardVector(layers, [xNorm, tNorm], activation);
+          const err = cache.out;
+          bcDataLoss += (0.5 * err * err) / totalIcBc;
+          accumulateBackward(
+            layers,
+            cache,
+            (icBcWeight * err) / totalIcBc,
+            gradW,
+            gradB,
+            activation,
+          );
+        }
+      }
+
+      // Interior collocation grid (6 x 6 = 36 points)
+      const nxCol = 6;
+      const ntCol = 6;
+      const nInt = nxCol * ntCol;
+      const h = 0.04;
+      const hNorm = 2 * h;
+      const scale = 0.25;
+      const wPde = params.pdeWeight;
+
+      for (let ix = 1; ix <= nxCol; ix++) {
+        const x = ix / (nxCol + 1);
+        const xNorm = 2 * x - 1;
+        for (let it = 1; it <= ntCol; it++) {
+          const t = it / (ntCol + 1);
+          const tNorm = 2 * t - 1;
+
+          const c00 = forwardVector(layers, [xNorm, tNorm], activation);
+          const cxP = forwardVector(layers, [xNorm + hNorm, tNorm], activation);
+          const cxM = forwardVector(layers, [xNorm - hNorm, tNorm], activation);
+          const ctP = forwardVector(layers, [xNorm, tNorm + hNorm], activation);
+          const ctM = forwardVector(layers, [xNorm, tNorm - hNorm], activation);
+
+          const ut = (ctP.out - ctM.out) / (2 * h);
+          const uxx = (cxP.out - 2 * c00.out + cxM.out) / (h * h);
+          const R = ut - alphaDiff * uxx;
+          const scaledR = R * scale;
+          pdeLoss += (0.5 * scaledR * scaledR) / nInt;
+
+          const factor = (wPde * scaledR * scale) / nInt;
+          accumulateBackward(layers, c00, factor * ((2 * alphaDiff) / (h * h)), gradW, gradB, activation);
+          accumulateBackward(layers, cxP, factor * (-alphaDiff / (h * h)), gradW, gradB, activation);
+          accumulateBackward(layers, cxM, factor * (-alphaDiff / (h * h)), gradW, gradB, activation);
+          accumulateBackward(layers, ctP, factor * (1 / (2 * h)), gradW, gradB, activation);
+          accumulateBackward(layers, ctM, factor * (-1 / (2 * h)), gradW, gradB, activation);
+        }
       }
     } else {
       // Morse Potential Energy Surface surrogate on r in [0.65, 2.4]
@@ -390,14 +575,14 @@ export function stepPinnTraining(
           de,
         );
 
-        const cZero = forwardScalar(layers, xNorm);
+        const cZero = forwardVector(layers, [xNorm], activation);
         const errE = cZero.out - targetE;
         bcDataLoss += (0.5 * errE * errE) / nSamples;
-        accumulateBackward(layers, cZero, errE / nSamples, gradW, gradB);
+        accumulateBackward(layers, cZero, errE / nSamples, gradW, gradB, activation);
 
         // Force-matching physics loss: F_pred = -dV_pred/dr
-        const cMinus = forwardScalar(layers, xNorm - hNorm);
-        const cPlus = forwardScalar(layers, xNorm + hNorm);
+        const cMinus = forwardVector(layers, [xNorm - hNorm], activation);
+        const cPlus = forwardVector(layers, [xNorm + hNorm], activation);
         const predForce = -(cPlus.out - cMinus.out) / (2 * hR);
         const errF = predForce - targetF;
         const forceScale = 0.2;
@@ -411,6 +596,7 @@ export function stepPinnTraining(
           factorF * (-1 / (2 * hR)),
           gradW,
           gradB,
+          activation,
         );
         accumulateBackward(
           layers,
@@ -418,6 +604,7 @@ export function stepPinnTraining(
           factorF * (1 / (2 * hR)),
           gradW,
           gradB,
+          activation,
         );
       }
     }
@@ -478,6 +665,7 @@ export function evaluatePinnCurve(
   points = 80,
 ): PinnEvaluation {
   const params = sanitizePinnParams(rawParams);
+  const act = params.activation;
   const n = Math.max(16, Math.min(200, Math.floor(points)));
   const xArr = new Float64Array(n);
   const predArr = new Float64Array(n);
@@ -489,9 +677,9 @@ export function evaluatePinnCurve(
     for (let i = 0; i < n; i++) {
       const x = i / (n - 1);
       const xNorm = 2 * x - 1;
-      const u = predictPinnScalar(state.layers, xNorm);
-      const uPlus = predictPinnScalar(state.layers, xNorm + 2 * h);
-      const uMinus = predictPinnScalar(state.layers, xNorm - 2 * h);
+      const u = predictPinnScalar(state.layers, xNorm, act);
+      const uPlus = predictPinnScalar(state.layers, xNorm + 2 * h, act);
+      const uMinus = predictPinnScalar(state.layers, xNorm - 2 * h, act);
       const du = (uPlus - uMinus) / (2 * h);
       const d2u = (uPlus - 2 * u + uMinus) / (h * h);
       const res =
@@ -507,6 +695,20 @@ export function evaluatePinnCurve(
       );
       resArr[i] = clampFinite(res, -50, 50, 0);
     }
+  } else if (params.problem === 'transient_heat_2d') {
+    // Evaluate t = 0.5 slice for 1D curve readout compatibility
+    const alphaDiff = 0.08 * params.nonlinearity;
+    const amplitude = params.sourceStrength / 6.0;
+    const tSlice = 0.5;
+    for (let i = 0; i < n; i++) {
+      const x = i / (n - 1);
+      const pred = predictPinn2D(state.layers, 2 * x - 1, 2 * tSlice - 1, act);
+      const exact = exactTransientHeat2D(x, tSlice, alphaDiff, amplitude);
+      xArr[i] = x;
+      predArr[i] = pred;
+      exactArr[i] = exact;
+      resArr[i] = clampFinite(pred - exact, -20, 20, 0);
+    }
   } else {
     const rMin = 0.65;
     const rMax = 2.4;
@@ -515,7 +717,7 @@ export function evaluatePinnCurve(
     for (let i = 0; i < n; i++) {
       const r = rMin + ((rMax - rMin) * i) / (n - 1);
       const xNorm = (2 * (r - rMin)) / (rMax - rMin) - 1;
-      const pred = predictPinnScalar(state.layers, xNorm);
+      const pred = predictPinnScalar(state.layers, xNorm, act);
       const { energy } = exactMorsePotential(r, stiffnessA, de);
       xArr[i] = r;
       predArr[i] = pred;
@@ -532,13 +734,114 @@ export function evaluatePinnCurve(
   };
 }
 
+export function evaluatePinnHeatmap(
+  state: PinnState,
+  rawParams: PinnParams,
+  nx = 36,
+  nt = 36,
+): PinnHeatmapEvaluation {
+  const params = sanitizePinnParams(rawParams);
+  const act = params.activation;
+  const alphaDiff = 0.08 * params.nonlinearity;
+  const amplitude = params.sourceStrength / 6.0;
+
+  const xCoords = new Float64Array(nx);
+  const tCoords = new Float64Array(nt);
+  const predicted = new Float64Array(nx * nt);
+  const exact = new Float64Array(nx * nt);
+  const absError = new Float64Array(nx * nt);
+
+  let maxVal = Math.max(0.1, amplitude);
+  let sqErrSum = 0;
+
+  for (let ix = 0; ix < nx; ix++) {
+    xCoords[ix] = ix / (nx - 1);
+  }
+  for (let it = 0; it < nt; it++) {
+    tCoords[it] = it / (nt - 1);
+  }
+
+  for (let it = 0; it < nt; it++) {
+    const t = tCoords[it];
+    const tNorm = 2 * t - 1;
+    for (let ix = 0; ix < nx; ix++) {
+      const x = xCoords[ix];
+      const xNorm = 2 * x - 1;
+      const pred = predictPinn2D(state.layers, xNorm, tNorm, act);
+      const ex = exactTransientHeat2D(x, t, alphaDiff, amplitude);
+      const err = Math.abs(pred - ex);
+      const idx = it * nx + ix;
+      predicted[idx] = pred;
+      exact[idx] = ex;
+      absError[idx] = err;
+      if (Math.abs(pred) > maxVal) maxVal = Math.abs(pred);
+      sqErrSum += err * err;
+    }
+  }
+
+  return {
+    nx,
+    nt,
+    xCoords,
+    tCoords,
+    predicted,
+    exact,
+    absError,
+    maxVal,
+    mse: sqErrSum / Math.max(1, nx * nt),
+  };
+}
+
+/**
+ * Computes analytical input gradient du/d(inputs) via backpropagation and
+ * allows verifying exact SIREN/SiLU/tanh gradients in unit tests.
+ */
+export function computePinnInputGradient(
+  layers: readonly MlpLayer[],
+  inputs: readonly number[],
+  activation: PinnActivation,
+): number[] {
+  const cache = forwardVector(layers, inputs, activation);
+  const l1 = layers[0];
+  const l2 = layers[1];
+  const l3 = layers[2];
+
+  const dA2 = new Float64Array(l3.inDim);
+  for (let i = 0; i < l3.inDim; i++) {
+    dA2[i] = l3.weights[i];
+  }
+
+  const dA1 = new Float64Array(l2.inDim);
+  for (let j = 0; j < l2.outDim; j++) {
+    const dz = dA2[j] * activateDeriv(cache.z2[j], cache.a2[j], activation);
+    const row = j * l2.inDim;
+    for (let i = 0; i < l2.inDim; i++) {
+      dA1[i] += dz * l2.weights[row + i];
+    }
+  }
+
+  const dInputs = new Array<number>(l1.inDim).fill(0);
+  for (let j = 0; j < l1.outDim; j++) {
+    const dz = dA1[j] * activateDeriv(cache.z1[j], cache.a1[j], activation);
+    const row = j * l1.inDim;
+    for (let i = 0; i < l1.inDim; i++) {
+      dInputs[i] += dz * l1.weights[row + i];
+    }
+  }
+  return dInputs;
+}
+
 // ============================================================================
 // PART B: 2D Lennard-Jones Crystal MD + Crystal Property Predictor
 // ============================================================================
 
+export type MdTempRampMode = 'off' | 'heating' | 'annealing';
+export type MdPhase = 'Crystalline Solid' | 'Liquid' | 'Supercritical/Gas';
+
 export interface MdParams {
   targetTemp: number; // T*
   thermostatEnabled: boolean; // false = pure NVE, true = Berendsen NVT
+  tempRampMode?: MdTempRampMode;
   dt: number;
   latticeScale: number; // multiplier around equilibrium spacing 2^(1/6)
 }
@@ -546,6 +849,7 @@ export interface MdParams {
 export const DEFAULT_MD_PARAMS: MdParams = {
   targetTemp: 0.12,
   thermostatEnabled: true,
+  tempRampMode: 'off',
   dt: 0.004,
   latticeScale: 1.02,
 };
@@ -557,12 +861,14 @@ export interface MdTelemetryPoint {
   total: number;
   temperature: number;
   msd: number;
+  lindemann?: number;
 }
 
 export interface MdSimulation {
   nAtoms: number;
   lx: number;
   ly: number;
+  a0: number;
   time: number;
   stepCount: number;
   x: Float64Array;
@@ -580,7 +886,11 @@ export interface MdSimulation {
   totalEnergy: number;
   initialTotalEnergy: number;
   temperature: number;
+  effectiveTargetTemp: number;
   msd: number;
+  lindemann: number;
+  rdfFirstPeak: number;
+  phase: MdPhase;
   rdfBins: Float64Array;
   rdfCenters: Float64Array;
   telemetry: MdTelemetryPoint[];
@@ -588,13 +898,48 @@ export interface MdSimulation {
 
 const LJ_RCUT = 2.6;
 
-export function sanitizeMdParams(params: MdParams): MdParams {
+export function sanitizeMdParams(params: MdParams): Required<MdParams> {
+  const ramp: MdTempRampMode =
+    params.tempRampMode === 'heating' || params.tempRampMode === 'annealing'
+      ? params.tempRampMode
+      : 'off';
   return {
     targetTemp: clampFinite(params.targetTemp, 0.01, 2.5, 0.12),
     thermostatEnabled: Boolean(params.thermostatEnabled),
+    tempRampMode: ramp,
     dt: clampFinite(params.dt, 0.0005, 0.01, 0.004),
     latticeScale: clampFinite(params.latticeScale, 0.94, 1.35, 1.02),
   };
+}
+
+export function computeLindemannAndPhase(
+  msd: number,
+  a0: number,
+  rdfCenters: ArrayLike<number>,
+  rdfBins: ArrayLike<number>,
+  temperature: number,
+): { lindemann: number; rdfFirstPeak: number; phase: MdPhase } {
+  const safeA0 = Math.max(0.5, a0);
+  const rmsDisp = Math.sqrt(Math.max(0, Number.isFinite(msd) ? msd : 0));
+  const lindemann = clampFinite(rmsDisp / safeA0, 0, 50, 0);
+
+  let rdfFirstPeak = 0;
+  for (let i = 0; i < rdfCenters.length; i++) {
+    const r = rdfCenters[i];
+    if (r >= 0.75 && r <= 1.55) {
+      if (rdfBins[i] > rdfFirstPeak) rdfFirstPeak = rdfBins[i];
+    }
+  }
+  rdfFirstPeak = clampFinite(rdfFirstPeak, 0, 20, 0);
+
+  let phase: MdPhase = 'Crystalline Solid';
+  if (rdfFirstPeak < 1.55 || (temperature > 1.35 && lindemann > 0.55)) {
+    phase = 'Supercritical/Gas';
+  } else if (lindemann >= 0.16 || rdfFirstPeak < 2.35) {
+    phase = 'Liquid';
+  }
+
+  return { lindemann, rdfFirstPeak, phase };
 }
 
 function shiftedForceLJ(r2: number): { pairU: number; fOverR: number } {
@@ -774,6 +1119,7 @@ export function createMdSimulation(
     nAtoms,
     lx,
     ly,
+    a0,
     time: 0,
     stepCount: 0,
     x,
@@ -791,7 +1137,11 @@ export function createMdSimulation(
     totalEnergy: kinetic,
     initialTotalEnergy: kinetic,
     temperature: kinetic / nAtoms,
+    effectiveTargetTemp: params.targetTemp,
     msd: 0,
+    lindemann: 0,
+    rdfFirstPeak: 0,
+    phase: 'Crystalline Solid',
     rdfBins: new Float64Array(nBins),
     rdfCenters: new Float64Array(nBins),
     telemetry: [],
@@ -801,6 +1151,16 @@ export function createMdSimulation(
   sim.totalEnergy = sim.kinetic + sim.potential;
   sim.initialTotalEnergy = sim.totalEnergy;
   computeRdf(sim);
+  const phaseInfo = computeLindemannAndPhase(
+    0,
+    a0,
+    sim.rdfCenters,
+    sim.rdfBins,
+    sim.temperature,
+  );
+  sim.lindemann = phaseInfo.lindemann;
+  sim.rdfFirstPeak = phaseInfo.rdfFirstPeak;
+  sim.phase = phaseInfo.phase;
   sim.telemetry.push({
     time: 0,
     kinetic: sim.kinetic,
@@ -808,6 +1168,7 @@ export function createMdSimulation(
     total: sim.totalEnergy,
     temperature: sim.temperature,
     msd: 0,
+    lindemann: sim.lindemann,
   });
 
   return sim;
@@ -823,7 +1184,19 @@ export function stepMdSimulation(
   const dt = params.dt;
   const count = Math.max(1, Math.min(30, Math.floor(substeps)));
 
+  if (params.tempRampMode === 'off') {
+    sim.effectiveTargetTemp = params.targetTemp;
+  }
+
   for (let s = 0; s < count; s++) {
+    if (params.tempRampMode === 'heating') {
+      sim.effectiveTargetTemp = Math.min(1.65, sim.effectiveTargetTemp + 0.0018);
+    } else if (params.tempRampMode === 'annealing') {
+      sim.effectiveTargetTemp = Math.max(0.05, sim.effectiveTargetTemp - 0.0018);
+    }
+    const targetT = sim.effectiveTargetTemp;
+    const useThermostat = params.thermostatEnabled || params.tempRampMode !== 'off';
+
     // 1. Velocity-Verlet half-kick + drift
     for (let i = 0; i < nAtoms; i++) {
       vx[i] += 0.5 * ax[i] * dt;
@@ -852,13 +1225,13 @@ export function stepMdSimulation(
       kinetic += 0.5 * (vx[i] * vx[i] + vy[i] * vy[i]);
     }
 
-    let instTemp = safeDiv(kinetic, nAtoms, params.targetTemp);
+    let instTemp = safeDiv(kinetic, nAtoms, targetT);
 
-    // 4. Optional Berendsen thermostat (disabled in NVE mode)
-    if (params.thermostatEnabled && instTemp > 1e-6) {
+    // 4. Optional Berendsen thermostat (disabled in NVE mode unless ramping)
+    if (useThermostat && instTemp > 1e-6) {
       const tauT = 0.12;
       const lambda = clampFinite(
-        Math.sqrt(1 + (dt / tauT) * (params.targetTemp / instTemp - 1)),
+        Math.sqrt(1 + (dt / tauT) * (targetT / instTemp - 1)),
         0.92,
         1.08,
         1.0,
@@ -869,7 +1242,7 @@ export function stepMdSimulation(
         vy[i] *= lambda;
         kinetic += 0.5 * (vx[i] * vx[i] + vy[i] * vy[i]);
       }
-      instTemp = safeDiv(kinetic, nAtoms, params.targetTemp);
+      instTemp = safeDiv(kinetic, nAtoms, targetT);
     }
 
     sim.kinetic = kinetic;
@@ -879,7 +1252,7 @@ export function stepMdSimulation(
     sim.stepCount += 1;
   }
 
-  // Compute MSD & RDF
+  // Compute MSD & RDF & Lindemann melting parameter
   let msdSum = 0;
   for (let i = 0; i < nAtoms; i++) {
     const dx = ux[i] - x0[i];
@@ -888,6 +1261,16 @@ export function stepMdSimulation(
   }
   sim.msd = clampFinite(msdSum / nAtoms, 0, 1e4, 0);
   computeRdf(sim);
+  const phaseInfo = computeLindemannAndPhase(
+    sim.msd,
+    sim.a0,
+    sim.rdfCenters,
+    sim.rdfBins,
+    sim.temperature,
+  );
+  sim.lindemann = phaseInfo.lindemann;
+  sim.rdfFirstPeak = phaseInfo.rdfFirstPeak;
+  sim.phase = phaseInfo.phase;
 
   sim.telemetry.push({
     time: sim.time,
@@ -896,6 +1279,7 @@ export function stepMdSimulation(
     total: sim.totalEnergy,
     temperature: sim.temperature,
     msd: sim.msd,
+    lindemann: sim.lindemann,
   });
   if (sim.telemetry.length > 240) {
     sim.telemetry.splice(0, sim.telemetry.length - 240);

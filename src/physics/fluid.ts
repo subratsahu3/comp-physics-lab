@@ -1,8 +1,8 @@
 import { clampArray, clampFinite, hasNonFinite, safeDiv } from './guards';
 
-export type ObstaclePreset = 'cylinder' | 'airfoil' | 'dual_cylinders' | 'custom';
+export type ObstaclePreset = 'cylinder' | 'airfoil' | 'dual_cylinders' | 'custom' | 'none';
 export type FluidVizMode = 'vorticity' | 'velocity' | 'pressure' | 'streamlines';
-export type FluidBoundaryMode = 'channel' | 'periodic';
+export type FluidBoundaryMode = 'channel' | 'poiseuille' | 'cavity' | 'periodic';
 
 export interface FluidParams {
   reynolds: number;
@@ -50,6 +50,22 @@ export interface TracerParticle {
   age: number;
 }
 
+export interface ProbeSample {
+  step: number;
+  ux: number;
+  uy: number;
+  speed: number;
+}
+
+export interface FftSpectrumResult {
+  frequencies: number[];
+  strouhalBins: number[];
+  magnitudes: number[];
+  dominantFreq: number;
+  strouhal: number;
+  peakMagnitude: number;
+}
+
 export interface FluidSimulation {
   nx: number;
   ny: number;
@@ -66,6 +82,13 @@ export interface FluidSimulation {
   solid: Uint8Array;
   particles: TracerParticle[];
   telemetry: FluidTelemetryPoint[];
+  probeX: number;
+  probeY: number;
+  probeUx: number;
+  probeUy: number;
+  probeSpeed: number;
+  probeHistory: ProbeSample[];
+  wakeSpectrum: FftSpectrumResult;
   totalMass: number;
   dragProxy: number;
   liftProxy: number;
@@ -75,7 +98,7 @@ export interface FluidSimulation {
 
 export function sanitizeFluidParams(params: FluidParams): FluidParams {
   return {
-    reynolds: clampFinite(params.reynolds, 15, 600, 140),
+    reynolds: clampFinite(params.reynolds, 5, 600, 140),
     inflowU: clampFinite(params.inflowU, 0.02, 0.13, 0.09),
     obstacle: params.obstacle,
     aoaDeg: clampFinite(params.aoaDeg, -22, 22, 8),
@@ -89,7 +112,7 @@ export function computeRelaxationTau(
   charLength = 14,
 ): { tau: number; viscosity: number; effectiveRe: number } {
   const safeU = clampFinite(inflowU, 0.02, 0.13, 0.09);
-  const safeRe = clampFinite(reynolds, 15, 600, 140);
+  const safeRe = clampFinite(reynolds, 5, 600, 140);
   const targetNu = (safeU * charLength) / safeRe;
   // Clamp tau >= 0.525 to maintain BGK stability on D2Q9
   const tau = clampFinite(0.5 + 3 * targetNu, 0.525, 2.5, 0.56);
@@ -106,6 +129,9 @@ export function buildObstacleMask(
   existingMask?: Uint8Array,
 ): Uint8Array {
   const solid = new Uint8Array(nx * ny);
+  if (preset === 'none') {
+    return solid;
+  }
   if (preset === 'custom' && existingMask && existingMask.length === nx * ny) {
     solid.set(existingMask);
     return solid;
@@ -234,10 +260,16 @@ export function createFluidSimulation(
   );
 
   // Small vertical perturbation helps symmetry breaking for Kármán vortex shedding
-  const u0 = params.boundaryMode === 'channel' ? params.inflowU : 0.04;
+  const u0 =
+    params.boundaryMode === 'channel' || params.boundaryMode === 'poiseuille'
+      ? params.inflowU
+      : params.boundaryMode === 'cavity'
+        ? 0
+        : 0.04;
   let totalMass = 0;
 
   for (let y = 0; y < ny; y++) {
+    const yNorm = ny > 1 ? y / (ny - 1) : 0.5;
     for (let x = 0; x < nx; x++) {
       const idx = y * nx + x;
       if (solid[idx]) {
@@ -249,13 +281,20 @@ export function createFluidSimulation(
           fNext[idx * 9 + k] = W[k];
         }
       } else {
-        const pertY = 0.002 * Math.sin((2 * Math.PI * y) / ny);
+        const initUx =
+          params.boundaryMode === 'poiseuille'
+            ? 4 * u0 * yNorm * (1 - yNorm)
+            : u0;
+        const pertY =
+          params.boundaryMode === 'cavity'
+            ? 0
+            : 0.002 * Math.sin((2 * Math.PI * y) / ny);
         rho[idx] = 1.0;
-        ux[idx] = u0;
+        ux[idx] = initUx;
         uy[idx] = pertY;
         totalMass += 1.0;
         for (let k = 0; k < 9; k++) {
-          const feq = equilibrium(k, 1.0, u0, pertY);
+          const feq = equilibrium(k, 1.0, initUx, pertY);
           f[idx * 9 + k] = feq;
           fNext[idx * 9 + k] = feq;
         }
@@ -263,7 +302,10 @@ export function createFluidSimulation(
     }
   }
 
-  return {
+  const probeX = params.boundaryMode === 'cavity' ? Math.round(nx * 0.5) : Math.round(nx * 0.48);
+  const probeY = params.boundaryMode === 'cavity' ? Math.round(ny * 0.35) : Math.round(ny * 0.55);
+
+  const sim: FluidSimulation = {
     nx,
     ny,
     stepCount: 0,
@@ -279,11 +321,243 @@ export function createFluidSimulation(
     solid,
     particles: createInitialParticles(nx, ny),
     telemetry: [],
+    probeX,
+    probeY,
+    probeUx: 0,
+    probeUy: 0,
+    probeSpeed: 0,
+    probeHistory: [],
+    wakeSpectrum: {
+      frequencies: [],
+      strouhalBins: [],
+      magnitudes: [],
+      dominantFreq: 0,
+      strouhal: 0,
+      peakMagnitude: 0,
+    },
     totalMass,
     dragProxy: 0,
     liftProxy: 0,
     strouhalFreq: 0,
     repairedCount: 0,
+  };
+  const initProbe = sampleProbeVelocity(sim, probeX, probeY);
+  sim.probeUx = initProbe.ux;
+  sim.probeUy = initProbe.uy;
+  sim.probeSpeed = initProbe.speed;
+  return sim;
+}
+
+export function sampleProbeVelocity(
+  sim: Pick<FluidSimulation, 'nx' | 'ny' | 'ux' | 'uy' | 'solid'>,
+  gx: number,
+  gy: number,
+): { ux: number; uy: number; speed: number } {
+  const cx = clampFinite(gx, 0, sim.nx - 1, sim.nx * 0.5);
+  const cy = clampFinite(gy, 0, sim.ny - 1, sim.ny * 0.5);
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
+  const x1 = Math.min(sim.nx - 1, x0 + 1);
+  const y1 = Math.min(sim.ny - 1, y0 + 1);
+  const tx = cx - x0;
+  const ty = cy - y0;
+
+  const idx00 = y0 * sim.nx + x0;
+  const idx10 = y0 * sim.nx + x1;
+  const idx01 = y1 * sim.nx + x0;
+  const idx11 = y1 * sim.nx + x1;
+
+  if (sim.solid[Math.round(cy) * sim.nx + Math.round(cx)]) {
+    return { ux: 0, uy: 0, speed: 0 };
+  }
+
+  const uxVal =
+    (1 - tx) * (1 - ty) * sim.ux[idx00] +
+    tx * (1 - ty) * sim.ux[idx10] +
+    (1 - tx) * ty * sim.ux[idx01] +
+    tx * ty * sim.ux[idx11];
+  const uyVal =
+    (1 - tx) * (1 - ty) * sim.uy[idx00] +
+    tx * (1 - ty) * sim.uy[idx10] +
+    (1 - tx) * ty * sim.uy[idx01] +
+    tx * ty * sim.uy[idx11];
+
+  const safeUx = clampFinite(uxVal, -0.5, 0.5, 0);
+  const safeUy = clampFinite(uyVal, -0.5, 0.5, 0);
+  return {
+    ux: safeUx,
+    uy: safeUy,
+    speed: Math.hypot(safeUx, safeUy),
+  };
+}
+
+export function setFluidProbe(
+  sim: FluidSimulation,
+  gx: number,
+  gy: number,
+): void {
+  sim.probeX = clampFinite(gx, 1, sim.nx - 2, sim.nx * 0.48);
+  sim.probeY = clampFinite(gy, 1, sim.ny - 2, sim.ny * 0.55);
+  sim.probeHistory = [];
+  sim.wakeSpectrum = {
+    frequencies: [],
+    strouhalBins: [],
+    magnitudes: [],
+    dominantFreq: 0,
+    strouhal: 0,
+    peakMagnitude: 0,
+  };
+  const v = sampleProbeVelocity(sim, sim.probeX, sim.probeY);
+  sim.probeUx = v.ux;
+  sim.probeUy = v.uy;
+  sim.probeSpeed = v.speed;
+}
+
+/**
+ * In-place iterative radix-2 Cooley-Tukey FFT.
+ * Input length is padded/truncated to a power of 2.
+ */
+export function computeRadix2FFT(
+  realInput: ArrayLike<number>,
+): { re: Float64Array; im: Float64Array } {
+  let n = 1;
+  while (n < realInput.length) n <<= 1;
+  n = Math.max(2, n);
+
+  const re = new Float64Array(n);
+  const im = new Float64Array(n);
+  const len = Math.min(realInput.length, n);
+  for (let i = 0; i < len; i++) {
+    re[i] = Number.isFinite(realInput[i]) ? realInput[i] : 0;
+  }
+
+  // Bit-reversal permutation
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    while (j & bit) {
+      j ^= bit;
+      bit >>= 1;
+    }
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i];
+      re[i] = re[j];
+      re[j] = tr;
+    }
+  }
+
+  // Butterfly stages
+  for (let size = 2; size <= n; size <<= 1) {
+    const half = size >> 1;
+    const angleStep = (-2 * Math.PI) / size;
+    for (let start = 0; start < n; start += size) {
+      for (let k = 0; k < half; k++) {
+        const angle = angleStep * k;
+        const wr = Math.cos(angle);
+        const wi = Math.sin(angle);
+        const evenIdx = start + k;
+        const oddIdx = evenIdx + half;
+        const tr = wr * re[oddIdx] - wi * im[oddIdx];
+        const ti = wr * im[oddIdx] + wi * re[oddIdx];
+        re[oddIdx] = re[evenIdx] - tr;
+        im[oddIdx] = im[evenIdx] - ti;
+        re[evenIdx] += tr;
+        im[evenIdx] += ti;
+      }
+    }
+  }
+
+  return { re, im };
+}
+
+/**
+ * Computes single-sided Hann-windowed FFT wake spectrum and recovers dominant
+ * vortex-shedding frequency f_shed and Strouhal number St = f_shed * D / U0.
+ */
+export function computeWakeSpectrumFFT(
+  signal: ArrayLike<number>,
+  sampleDtSteps: number,
+  inflowU: number,
+  charLength = 14,
+): FftSpectrumResult {
+  const rawLen = signal.length;
+  if (rawLen < 16) {
+    return {
+      frequencies: [],
+      strouhalBins: [],
+      magnitudes: [],
+      dominantFreq: 0,
+      strouhal: 0,
+      peakMagnitude: 0,
+    };
+  }
+
+  const dt = Math.max(1, sampleDtSteps);
+  const safeU = Math.max(0.005, inflowU);
+
+  // Subtract DC mean and apply Hann window
+  let mean = 0;
+  for (let i = 0; i < rawLen; i++) {
+    mean += Number.isFinite(signal[i]) ? signal[i] : 0;
+  }
+  mean /= rawLen;
+
+  let fftLen = 1;
+  while (fftLen < Math.max(256, rawLen)) fftLen <<= 1;
+
+  const windowed = new Float64Array(fftLen);
+  for (let i = 0; i < rawLen; i++) {
+    const w = rawLen > 1 ? 0.5 * (1 - Math.cos((2 * Math.PI * i) / (rawLen - 1))) : 1;
+    windowed[i] = ((Number.isFinite(signal[i]) ? signal[i] : mean) - mean) * w;
+  }
+
+  const { re, im } = computeRadix2FFT(windowed);
+  const halfBins = fftLen >> 1;
+  const frequencies: number[] = [];
+  const strouhalBins: number[] = [];
+  const magnitudes: number[] = [];
+
+  let peakBin = 1;
+  let peakMag = 0;
+  const normScale = 2 / Math.max(1, rawLen * 0.5);
+
+  for (let k = 1; k < halfBins; k++) {
+    const freq = k / (fftLen * dt);
+    const st = (freq * charLength) / safeU;
+    const mag = Math.hypot(re[k], im[k]) * normScale;
+    frequencies.push(freq);
+    strouhalBins.push(st);
+    magnitudes.push(mag);
+    if (mag > peakMag) {
+      peakMag = mag;
+      peakBin = k;
+    }
+  }
+
+  // Parabolic interpolation around peak bin for sub-bin frequency accuracy
+  let refinedBin = peakBin;
+  const idx = peakBin - 1;
+  if (idx > 0 && idx + 1 < magnitudes.length && peakMag > 1e-10) {
+    const mLeft = magnitudes[idx - 1];
+    const mCenter = magnitudes[idx];
+    const mRight = magnitudes[idx + 1];
+    const denom = mLeft - 2 * mCenter + mRight;
+    if (Math.abs(denom) > 1e-12) {
+      const delta = clampFinite((0.5 * (mLeft - mRight)) / denom, -0.5, 0.5, 0);
+      refinedBin = peakBin + delta;
+    }
+  }
+
+  const dominantFreq = peakMag > 1e-8 ? refinedBin / (fftLen * dt) : 0;
+  const strouhal = clampFinite((dominantFreq * charLength) / safeU, 0, 2.5, 0);
+
+  return {
+    frequencies,
+    strouhalBins,
+    magnitudes,
+    dominantFreq,
+    strouhal,
+    peakMagnitude: peakMag,
   };
 }
 
@@ -370,8 +644,10 @@ export function stepFluidSimulation(
 
   const omega = 1 / tau;
   const u0 = params.inflowU;
-  const periodic = params.boundaryMode === 'periodic';
+  const mode = params.boundaryMode;
+  const periodic = mode === 'periodic';
   const count = Math.max(1, Math.min(20, Math.floor(substeps)));
+  const PROBE_STRIDE = 6;
 
   let lastDrag = 0;
   let lastLift = 0;
@@ -434,10 +710,27 @@ export function stepFluidSimulation(
             else if (nxTarget >= nx) nxTarget -= nx;
             if (nyTarget < 0) nyTarget += ny;
             else if (nyTarget >= ny) nyTarget -= ny;
+          } else if (mode === 'cavity') {
+            // Closed box: bottom, left, right are no-slip bounce-back; top lid y=0 handled below
+            if (nyTarget < 0) {
+              continue;
+            }
+            if (nyTarget >= ny || nxTarget < 0 || nxTarget >= nx) {
+              fNext[base + OPP[k]] = fPost;
+              continue;
+            }
+          } else if (mode === 'poiseuille') {
+            // No-slip bounce-back on top/bottom walls; inlet/outlet handled below
+            if (nyTarget < 0 || nyTarget >= ny) {
+              fNext[base + OPP[k]] = fPost;
+              continue;
+            }
+            if (nxTarget < 0 || nxTarget >= nx) {
+              continue;
+            }
           } else {
             // Free-slip specular bounce on top/bottom walls (y=0, y=ny-1)
             if (nyTarget < 0 || nyTarget >= ny) {
-              // Reflect y-component: k -> kReflectedY
               const refK =
                 k === 2 ? 4 : k === 4 ? 2 : k === 5 ? 8 : k === 8 ? 5 : k === 6 ? 7 : k === 7 ? 6 : k;
               const xClamp = Math.max(0, Math.min(nx - 1, nxTarget));
@@ -445,7 +738,6 @@ export function stepFluidSimulation(
               continue;
             }
             if (nxTarget < 0 || nxTarget >= nx) {
-              // Handled by inlet/outlet BCs below
               continue;
             }
           }
@@ -463,15 +755,16 @@ export function stepFluidSimulation(
       }
     }
 
-    // 2. Open channel boundary conditions (Zou-He velocity inlet + zero-grad outlet)
-    if (!periodic) {
+    // 2. Boundary conditions
+    if (mode === 'channel' || mode === 'poiseuille') {
       for (let y = 0; y < ny; y++) {
+        const yNorm = ny > 1 ? y / (ny - 1) : 0.5;
         // Inlet x = 0
         const inIdx = y * nx;
         if (!solid[inIdx]) {
           const inBase = inIdx * 9;
           const uyIn = 0;
-          const uxIn = u0;
+          const uxIn = mode === 'poiseuille' ? 4 * u0 * yNorm * (1 - yNorm) : u0;
           const f0 = fNext[inBase + 0];
           const f2 = fNext[inBase + 2];
           const f4 = fNext[inBase + 4];
@@ -503,6 +796,27 @@ export function stepFluidSimulation(
           fNext[outBase + 7] = fNext[prevBase + 7];
         }
       }
+    } else if (mode === 'cavity') {
+      // Top moving lid along y = 0 (skipping corners x = 0, x = nx - 1)
+      for (let x = 1; x < nx - 1; x++) {
+        if (solid[x]) continue;
+        const base = x * 9;
+        const f0 = fNext[base + 0];
+        const f1 = fNext[base + 1];
+        const f3 = fNext[base + 3];
+        const f4 = fNext[base + 4];
+        const f7 = fNext[base + 7];
+        const f8 = fNext[base + 8];
+        const rhoLid = clampFinite(
+          f0 + f1 + f3 + 2 * (f4 + f7 + f8),
+          0.5,
+          2.0,
+          1.0,
+        );
+        fNext[base + 2] = f4;
+        fNext[base + 5] = f7 - 0.5 * (f1 - f3) + 0.5 * rhoLid * u0;
+        fNext[base + 6] = f8 + 0.5 * (f1 - f3) - 0.5 * rhoLid * u0;
+      }
     }
 
     // 3. Swap buffers and check numerical safety
@@ -517,6 +831,19 @@ export function stepFluidSimulation(
     lastLift = liftForce;
     lastMass = totalMass;
     lastMaxSpeed = maxSpeed;
+
+    if (sim.stepCount % PROBE_STRIDE === 0) {
+      const pSample = sampleProbeVelocity(sim, sim.probeX, sim.probeY);
+      sim.probeHistory.push({
+        step: sim.stepCount,
+        ux: pSample.ux,
+        uy: pSample.uy,
+        speed: pSample.speed,
+      });
+      if (sim.probeHistory.length > 512) {
+        sim.probeHistory.splice(0, sim.probeHistory.length - 512);
+      }
+    }
   }
 
   // 4. Compute vorticity (curl = d(uy)/dx - d(ux)/dy)
@@ -552,10 +879,28 @@ export function stepFluidSimulation(
         Math.floor(Math.max(0, Math.min(nx - 1, p.x)))] === 1;
 
     if (outOfBounds || hitSolid) {
-      p.x = periodic ? ((p.x + nx) % (nx - 2)) + 1 : 2 + Math.random() * 4;
-      p.y = 2 + Math.random() * (ny - 4);
+      if (periodic) {
+        p.x = ((p.x + nx) % (nx - 2)) + 1;
+        p.y = 2 + Math.random() * (ny - 4);
+      } else if (mode === 'cavity') {
+        p.x = 3 + Math.random() * (nx - 6);
+        p.y = 3 + Math.random() * (ny - 6);
+      } else {
+        p.x = 2 + Math.random() * 4;
+        p.y = 2 + Math.random() * (ny - 4);
+      }
       p.age = 0;
     }
+  }
+
+  const probeNow = sampleProbeVelocity(sim, sim.probeX, sim.probeY);
+  sim.probeUx = probeNow.ux;
+  sim.probeUy = probeNow.uy;
+  sim.probeSpeed = probeNow.speed;
+
+  if (sim.probeHistory.length >= 24) {
+    const uySignal = sim.probeHistory.map((h) => h.uy);
+    sim.wakeSpectrum = computeWakeSpectrumFFT(uySignal, PROBE_STRIDE, u0, 14);
   }
 
   sim.totalMass = lastMass;
@@ -573,6 +918,9 @@ export function stepFluidSimulation(
     if (sim.telemetry.length > 200) {
       sim.telemetry.splice(0, sim.telemetry.length - 200);
     }
-    sim.strouhalFreq = estimateStrouhal(sim.telemetry, u0);
+    sim.strouhalFreq =
+      sim.wakeSpectrum.strouhal > 0
+        ? sim.wakeSpectrum.strouhal
+        : estimateStrouhal(sim.telemetry, u0);
   }
 }

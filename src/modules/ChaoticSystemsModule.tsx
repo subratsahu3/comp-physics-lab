@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Crosshair,
   Download,
   FileJson,
   Image as ImageIcon,
   Pause,
   Play,
   RotateCcw,
+  ZoomOut,
 } from 'lucide-react';
 import {
   ChaosParams,
@@ -25,19 +27,33 @@ import {
   exportTelemetryJSON,
   syncCanvasDPR,
 } from '../utils/exportUtils';
+import { NotebookSnapshotDraft } from '../utils/notebook';
 
-export const ChaoticSystemsModule: React.FC = () => {
+interface ChaoticSystemsModuleProps {
+  onRegisterSnapshot?: (provider: () => NotebookSnapshotDraft) => void;
+}
+
+export const ChaoticSystemsModule: React.FC<ChaoticSystemsModuleProps> = ({
+  onRegisterSnapshot,
+}) => {
   const [params, setParams] = useState<ChaosParams>(DEFAULT_CHAOS_PARAMS);
   const [running, setRunning] = useState(true);
   const [autoOrbit, setAutoOrbit] = useState(true);
   const [showBifurcation, setShowBifurcation] = useState(false);
   const [rRange, setRRange] = useState<[number, number]>([2.5, 4.0]);
+  const [xRange, setXRange] = useState<[number, number]>([0, 1]);
+  const [bifSelBox, setBifSelBox] = useState<{
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+  } | null>(null);
 
   const simRef = useRef<ChaosState>(createInitialChaosState(DEFAULT_CHAOS_PARAMS));
   const paramsRef = useRef<ChaosParams>(params);
   paramsRef.current = params;
 
-  const viewAnglesRef = useRef({ yaw: 0.65, pitch: 0.35 });
+  const viewAnglesRef = useRef({ yaw: 0.65, pitch: 0.35, zoom: 1.0 });
   const dragRef = useRef<{ active: boolean; x: number; y: number }>({
     active: false,
     x: 0,
@@ -46,10 +62,53 @@ export const ChaoticSystemsModule: React.FC = () => {
 
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const frameBoxRef = useRef<HTMLDivElement | null>(null);
+  const poincareCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const poincareBoxRef = useRef<HTMLDivElement | null>(null);
   const bifCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bifBoxRef = useRef<HTMLDivElement | null>(null);
+  const bifDragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+  }>({ active: false, startX: 0, startY: 0 });
 
   const [snapshot, setSnapshot] = useState<ChaosState>(simRef.current);
+
+  useEffect(() => {
+    if (!onRegisterSnapshot) return;
+    onRegisterSnapshot(() => {
+      const s = simRef.current;
+      const p = paramsRef.current;
+      const latest = s.telemetry[s.telemetry.length - 1];
+      const sysParams: Record<string, number | string> =
+        p.system === 'lorenz'
+          ? { sigma: p.lorenz.sigma, rho: p.lorenz.rho, beta: Number(p.lorenz.beta.toFixed(3)), dt: p.dt }
+          : p.system === 'rossler'
+            ? { a: p.rossler.a, b: p.rossler.b, c: p.rossler.c, dt: p.dt }
+            : {
+                m1: p.doublePendulum.m1,
+                m2: p.doublePendulum.m2,
+                l1: p.doublePendulum.l1,
+                l2: p.doublePendulum.l2,
+                dt: p.dt,
+              };
+
+      return {
+        module: 'chaos',
+        title: `${p.system === 'lorenz' ? 'Lorenz-63' : p.system === 'rossler' ? 'Rössler' : 'Double Pendulum'} Run (t=${s.time.toFixed(1)}s)`,
+        subtitle: Object.entries(sysParams)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(', '),
+        parameters: sysParams,
+        metrics: {
+          lyapunovMax: s.lyapunovMax,
+          separation: latest?.rawSeparation ?? p.delta0,
+          simTime: s.time,
+          poincareCrossings: s.poincarePoints.length,
+        },
+      };
+    });
+  }, [onRegisterSnapshot]);
 
   const handleReset = useCallback((nextParams?: ChaosParams) => {
     const p = nextParams ?? paramsRef.current;
@@ -68,12 +127,18 @@ export const ChaoticSystemsModule: React.FC = () => {
   const bifurcationData = useMemo(
     () =>
       showBifurcation
-        ? computeLogisticBifurcation(rRange[0], rRange[1], 360, 220, 56)
+        ? computeLogisticBifurcation(
+            rRange[0],
+            rRange[1],
+            rRange[1] - rRange[0] < 0.4 ? 560 : 380,
+            rRange[1] - rRange[0] < 0.4 ? 360 : 220,
+            rRange[1] - rRange[0] < 0.4 ? 80 : 56,
+          )
         : null,
     [showBifurcation, rRange],
   );
 
-  // Draw Logistic Map Bifurcation Explorer
+  // Draw Logistic Map Bifurcation Explorer + drag selection overlay
   useEffect(() => {
     if (!showBifurcation || !bifurcationData) return;
     const canvas = bifCanvasRef.current;
@@ -88,13 +153,15 @@ export const ChaoticSystemsModule: React.FC = () => {
     ctx.fillStyle = '#050811';
     ctx.fillRect(0, 0, w, h);
 
-    const padL = 46;
+    const padL = 52;
     const padR = 16;
     const padT = 26;
     const padB = 34;
     const plotW = w - padL - padR;
     const plotH = h - padT - padB;
     const [rMin, rMax] = rRange;
+    const [xMin, xMax] = xRange;
+    const xSpan = Math.max(1e-4, xMax - xMin);
 
     // Grid
     ctx.strokeStyle = '#141e33';
@@ -106,19 +173,22 @@ export const ChaoticSystemsModule: React.FC = () => {
       ctx.lineTo(padL + plotW, gy);
       ctx.stroke();
 
+      const xTick = xMax - (xSpan * i) / 4;
       ctx.fillStyle = '#647999';
       ctx.font = '10px ui-monospace, monospace';
       ctx.textAlign = 'right';
-      ctx.fillText((1 - i * 0.25).toFixed(2), padL - 6, gy + 3);
+      ctx.fillText(xTick.toFixed(xSpan < 0.2 ? 3 : 2), padL - 6, gy + 3);
     }
 
     // Bifurcation scatter points
-    ctx.fillStyle = 'rgba(34, 211, 238, 0.42)';
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.48)';
     const { rValues, xValues, count, lyapunovR, lyapunovValues, rCount } =
       bifurcationData;
     for (let i = 0; i < count; i++) {
+      const xv = xValues[i];
+      if (xv < xMin || xv > xMax) continue;
       const px = padL + ((rValues[i] - rMin) / (rMax - rMin)) * plotW;
-      const py = padT + (1 - xValues[i]) * plotH;
+      const py = padT + ((xMax - xv) / xSpan) * plotH;
       ctx.fillRect(px, py, 1.5, 1.5);
     }
 
@@ -137,18 +207,33 @@ export const ChaoticSystemsModule: React.FC = () => {
     ctx.beginPath();
     for (let i = 0; i < rCount; i++) {
       const px = padL + ((lyapunovR[i] - rMin) / (rMax - rMin)) * plotW;
-      const py = lyapZeroY - lyapunovValues[i] * 28;
+      const py = Math.max(padT, Math.min(padT + plotH, lyapZeroY - lyapunovValues[i] * 28));
       if (i === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     }
     ctx.stroke();
+
+    // Drag selection rectangle
+    if (bifSelBox) {
+      const sx = Math.min(bifSelBox.x0, bifSelBox.x1);
+      const sy = Math.min(bifSelBox.y0, bifSelBox.y1);
+      const sw = Math.abs(bifSelBox.x1 - bifSelBox.x0);
+      const sh = Math.abs(bifSelBox.y1 - bifSelBox.y0);
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.14)';
+      ctx.fillRect(sx, sy, sw, sh);
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(sx, sy, sw, sh);
+      ctx.setLineDash([]);
+    }
 
     // Labels
     ctx.fillStyle = '#e6edf7';
     ctx.font = '600 12px Inter, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText(
-      `Logistic Map Bifurcation x_{n+1} = r·x_n(1 - x_n)  &  λ(r) (amber)`,
+      `Logistic Map Bifurcation x_{n+1} = r·x_n(1 - x_n)  &  λ(r) (amber)  ·  Drag box to zoom`,
       padL,
       16,
     );
@@ -156,12 +241,117 @@ export const ChaoticSystemsModule: React.FC = () => {
     ctx.fillStyle = '#94a8c7';
     ctx.font = '10px ui-monospace, monospace';
     ctx.textAlign = 'center';
+    const rDigits = rMax - rMin < 0.08 ? 4 : rMax - rMin < 0.4 ? 3 : 2;
     for (let i = 0; i <= 5; i++) {
       const rTick = rMin + ((rMax - rMin) * i) / 5;
       const px = padL + (plotW * i) / 5;
-      ctx.fillText(rTick.toFixed(2), px, h - 10);
+      ctx.fillText(rTick.toFixed(rDigits), px, h - 10);
     }
-  }, [showBifurcation, bifurcationData, rRange]);
+  }, [showBifurcation, bifurcationData, rRange, xRange, bifSelBox]);
+
+  // Draw Poincaré Section Plotter
+  useEffect(() => {
+    const canvas = poincareCanvasRef.current;
+    const box = poincareBoxRef.current;
+    if (!canvas || !box) return;
+
+    const w = box.clientWidth || 360;
+    const h = 210;
+    const ctx = syncCanvasDPR(canvas, w, h);
+    if (!ctx) return;
+
+    ctx.fillStyle = '#070c17';
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 44;
+    const padR = 14;
+    const padT = 26;
+    const padB = 26;
+    const plotW = Math.max(20, w - padL - padR);
+    const plotH = Math.max(20, h - padT - padB);
+
+    const pts = snapshot.poincarePoints;
+    let uMin = params.system === 'double_pendulum' ? -Math.PI : -20;
+    let uMax = params.system === 'double_pendulum' ? Math.PI : 20;
+    let vMin = params.system === 'rossler' ? 0 : -20;
+    let vMax = params.system === 'rossler' ? 22 : 20;
+
+    if (pts.length >= 2) {
+      let minU = Infinity;
+      let maxU = -Infinity;
+      let minV = Infinity;
+      let maxV = -Infinity;
+      for (const pt of pts) {
+        if (pt.u < minU) minU = pt.u;
+        if (pt.u > maxU) maxU = pt.u;
+        if (pt.v < minV) minV = pt.v;
+        if (pt.v > maxV) maxV = pt.v;
+      }
+      const padU = Math.max(0.5, (maxU - minU) * 0.12);
+      const padV = Math.max(0.5, (maxV - minV) * 0.12);
+      uMin = minU - padU;
+      uMax = maxU + padU;
+      vMin = minV - padV;
+      vMax = maxV + padV;
+    }
+
+    // Grid
+    ctx.strokeStyle = '#162138';
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const gy = padT + (plotH * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(padL, gy);
+      ctx.lineTo(padL + plotW, gy);
+      ctx.stroke();
+
+      const vVal = vMax - ((vMax - vMin) * i) / 4;
+      ctx.fillStyle = '#647999';
+      ctx.font = '10px ui-monospace, monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(vVal.toFixed(1), padL - 5, gy + 3);
+    }
+
+    // Scatter points
+    const uSpan = Math.max(1e-6, uMax - uMin);
+    const vSpan = Math.max(1e-6, vMax - vMin);
+    for (let i = 0; i < pts.length; i++) {
+      const pt = pts[i];
+      const px = padL + ((pt.u - uMin) / uSpan) * plotW;
+      const py = padT + (1 - (pt.v - vMin) / vSpan) * plotH;
+      const ageFrac = (i + 1) / pts.length;
+      ctx.fillStyle =
+        i === pts.length - 1
+          ? '#f59e0b'
+          : `rgba(34, 211, 238, ${(0.25 + 0.7 * ageFrac).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(px, py, i === pts.length - 1 ? 3.2 : 2.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const sectionTitle =
+      params.system === 'lorenz'
+        ? `Poincaré Section (z = ${(params.lorenz.rho - 1).toFixed(1)}, ż > 0) · ${pts.length} pts`
+        : params.system === 'rossler'
+          ? `Poincaré Section (y = 0, ẏ > 0) · ${pts.length} pts`
+          : `Poincaré Section (θ₂ = 0, ω₂ > 0) · ${pts.length} pts`;
+
+    ctx.fillStyle = '#e6edf7';
+    ctx.font = '600 11px Inter, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(sectionTitle, padL, 15);
+
+    ctx.fillStyle = '#647999';
+    ctx.font = '10px Inter, sans-serif';
+    ctx.textAlign = 'right';
+    const axisLabel =
+      params.system === 'lorenz'
+        ? 'x (horiz) vs y (vert)'
+        : params.system === 'rossler'
+          ? 'x (horiz) vs z (vert)'
+          : 'θ₁ (rad) vs ω₁ (rad/s)';
+    ctx.fillText(axisLabel, padL + plotW, h - 7);
+  }, [snapshot.poincarePoints, params.system, params.lorenz.rho]);
 
   const drawMainCanvas = useCallback((state: ChaosState, p: ChaosParams) => {
     const canvas = mainCanvasRef.current;
@@ -278,7 +468,7 @@ export const ChaoticSystemsModule: React.FC = () => {
       drawPhase(state.trailPrimary, 'rgba(34, 211, 238, 0.9)');
     } else {
       // 3D rotatable projection for Lorenz-63 / Rössler
-      const { yaw, pitch } = viewAnglesRef.current;
+      const { yaw, pitch, zoom } = viewAnglesRef.current;
       const cosY = Math.cos(yaw);
       const sinY = Math.sin(yaw);
       const cosP = Math.cos(pitch);
@@ -286,7 +476,7 @@ export const ChaoticSystemsModule: React.FC = () => {
 
       const isLorenz = p.system === 'lorenz';
       const centerZ = isLorenz ? 24 : 4;
-      const scale = isLorenz ? Math.min(w, h) / 62 : Math.min(w, h) / 36;
+      const scale = (isLorenz ? Math.min(w, h) / 62 : Math.min(w, h) / 36) * zoom;
       const cx = w * 0.5;
       const cy = h * 0.53;
 
@@ -302,6 +492,27 @@ export const ChaoticSystemsModule: React.FC = () => {
         const persp = 1 / (1 + zrr * 0.004);
         return [cx + xr * scale * persp, cy - yrr * scale * persp];
       };
+
+      // Poincaré plane visual reference in 3D for Lorenz
+      if (isLorenz) {
+        const zp = p.lorenz.rho - 1;
+        const b = 18;
+        const corners = [
+          project({ x: -b, y: -b, z: zp }),
+          project({ x: b, y: -b, z: zp }),
+          project({ x: b, y: b, z: zp }),
+          project({ x: -b, y: b, z: zp }),
+        ];
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.25)';
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.04)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(corners[0][0], corners[0][1]);
+        for (let i = 1; i < 4; i++) ctx.lineTo(corners[i][0], corners[i][1]);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
 
       // Subtle 3D axes triad in corner
       const axisLen = isLorenz ? 12 : 6;
@@ -700,14 +911,25 @@ export const ChaoticSystemsModule: React.FC = () => {
         )}
 
         {params.system !== 'double_pendulum' && (
-          <label className="toggle-row">
-            <span>Auto-rotate 3D projection</span>
-            <input
-              type="checkbox"
-              checked={autoOrbit}
-              onChange={(e) => setAutoOrbit(e.target.checked)}
-            />
-          </label>
+          <>
+            <label className="toggle-row">
+              <span>Auto-rotate 3D projection</span>
+              <input
+                type="checkbox"
+                checked={autoOrbit}
+                onChange={(e) => setAutoOrbit(e.target.checked)}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                viewAnglesRef.current = { yaw: 0.65, pitch: 0.35, zoom: 1.0 };
+              }}
+            >
+              Reset 3D View Angle
+            </button>
+          </>
         )}
 
         <p className="hint-text" style={{ margin: 0 }}>
@@ -811,6 +1033,9 @@ export const ChaoticSystemsModule: React.FC = () => {
           style={{ height: 420, cursor: params.system !== 'double_pendulum' ? 'grab' : 'default' }}
           onPointerDown={(e) => {
             dragRef.current = { active: true, x: e.clientX, y: e.clientY };
+            if (params.system !== 'double_pendulum' && autoOrbit) {
+              setAutoOrbit(false);
+            }
           }}
           onPointerMove={(e) => {
             if (!dragRef.current.active) return;
@@ -818,10 +1043,10 @@ export const ChaoticSystemsModule: React.FC = () => {
             const dy = e.clientY - dragRef.current.y;
             dragRef.current.x = e.clientX;
             dragRef.current.y = e.clientY;
-            viewAnglesRef.current.yaw += dx * 0.008;
+            viewAnglesRef.current.yaw += dx * 0.009;
             viewAnglesRef.current.pitch = Math.max(
-              -1.4,
-              Math.min(1.4, viewAnglesRef.current.pitch + dy * 0.008),
+              -1.45,
+              Math.min(1.45, viewAnglesRef.current.pitch + dy * 0.009),
             );
           }}
           onPointerUp={() => {
@@ -829,6 +1054,14 @@ export const ChaoticSystemsModule: React.FC = () => {
           }}
           onPointerLeave={() => {
             dragRef.current.active = false;
+          }}
+          onWheel={(e) => {
+            if (params.system === 'double_pendulum') return;
+            const factor = e.deltaY > 0 ? 0.92 : 1.08;
+            viewAnglesRef.current.zoom = Math.max(
+              0.45,
+              Math.min(2.6, viewAnglesRef.current.zoom * factor),
+            );
           }}
         >
           <canvas ref={mainCanvasRef} className="sim-canvas" />
@@ -884,35 +1117,141 @@ export const ChaoticSystemsModule: React.FC = () => {
           />
         </div>
 
+        <div className="panel control-stack" style={{ padding: '12px 14px' }}>
+          <div className="panel-title" style={{ marginBottom: 4 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Crosshair size={15} style={{ color: 'var(--accent-cyan)' }} />
+              Poincaré Section Plotter
+            </span>
+            <span className="hint-text">
+              {snapshot.poincarePoints.length} crossings recorded
+            </span>
+          </div>
+          <div ref={poincareBoxRef} className="canvas-frame" style={{ height: 210 }}>
+            <canvas ref={poincareCanvasRef} className="sim-canvas" />
+          </div>
+        </div>
+
         {showBifurcation && (
           <div className="panel control-stack">
             <div className="panel-title">
-              <span>Logistic Map Bifurcation Explorer</span>
+              <span>
+                Logistic Map Bifurcation Explorer [r: {rRange[0].toFixed(3)}..{rRange[1].toFixed(3)}]
+              </span>
               <div className="btn-row">
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => setRRange([2.5, 4.0])}
+                  onClick={() => {
+                    setRRange([2.5, 4.0]);
+                    setXRange([0, 1]);
+                  }}
                 >
-                  Full [2.5, 4.0]
+                  <ZoomOut size={13} />
+                  Reset Zoom
                 </button>
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => setRRange([3.4, 4.0])}
+                  onClick={() => {
+                    setRRange([3.4, 4.0]);
+                    setXRange([0, 1]);
+                  }}
                 >
                   Chaos [3.4, 4.0]
                 </button>
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => setRRange([3.82, 3.86])}
+                  onClick={() => {
+                    setRRange([3.54, 3.60]);
+                    setXRange([0.3, 0.92]);
+                  }}
                 >
-                  Period-3 Window
+                  Feigenbaum
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setRRange([3.82, 3.86]);
+                    setXRange([0, 1]);
+                  }}
+                >
+                  Period-3
                 </button>
               </div>
             </div>
-            <div ref={bifBoxRef} className="canvas-frame" style={{ height: 340 }}>
+            <div
+              ref={bifBoxRef}
+              className="canvas-frame"
+              style={{ height: 340, cursor: 'crosshair' }}
+              onPointerDown={(e) => {
+                const box = bifBoxRef.current;
+                if (!box) return;
+                const rect = box.getBoundingClientRect();
+                const x = e.clientX - rect.left;
+                const y = e.clientY - rect.top;
+                bifDragRef.current = { active: true, startX: x, startY: y };
+                setBifSelBox({ x0: x, y0: y, x1: x, y1: y });
+              }}
+              onPointerMove={(e) => {
+                if (!bifDragRef.current.active) return;
+                const box = bifBoxRef.current;
+                if (!box) return;
+                const rect = box.getBoundingClientRect();
+                const x = e.clientX - rect.left;
+                const y = e.clientY - rect.top;
+                setBifSelBox({
+                  x0: bifDragRef.current.startX,
+                  y0: bifDragRef.current.startY,
+                  x1: x,
+                  y1: y,
+                });
+              }}
+              onPointerUp={() => {
+                if (!bifDragRef.current.active) return;
+                bifDragRef.current.active = false;
+                const box = bifBoxRef.current;
+                if (box && bifSelBox) {
+                  const w = box.clientWidth || 640;
+                  const h = 340;
+                  const padL = 52;
+                  const padR = 16;
+                  const padT = 26;
+                  const padB = 34;
+                  const plotW = w - padL - padR;
+                  const plotH = h - padT - padB;
+                  const sx0 = Math.min(bifSelBox.x0, bifSelBox.x1);
+                  const sx1 = Math.max(bifSelBox.x0, bifSelBox.x1);
+                  const sy0 = Math.min(bifSelBox.y0, bifSelBox.y1);
+                  const sy1 = Math.max(bifSelBox.y0, bifSelBox.y1);
+                  if (sx1 - sx0 > 12 && sy1 - sy0 > 12) {
+                    const [rMin, rMax] = rRange;
+                    const [xMin, xMax] = xRange;
+                    const fR0 = Math.max(0, Math.min(1, (sx0 - padL) / plotW));
+                    const fR1 = Math.max(0, Math.min(1, (sx1 - padL) / plotW));
+                    const fX1 = Math.max(0, Math.min(1, 1 - (sy0 - padT) / plotH));
+                    const fX0 = Math.max(0, Math.min(1, 1 - (sy1 - padT) / plotH));
+                    const nextR0 = rMin + fR0 * (rMax - rMin);
+                    const nextR1 = rMin + fR1 * (rMax - rMin);
+                    const nextX0 = xMin + fX0 * (xMax - xMin);
+                    const nextX1 = xMin + fX1 * (xMax - xMin);
+                    if (nextR1 - nextR0 > 1e-4 && nextX1 - nextX0 > 1e-3) {
+                      setRRange([nextR0, nextR1]);
+                      setXRange([nextX0, nextX1]);
+                    }
+                  }
+                }
+                setBifSelBox(null);
+              }}
+              onPointerLeave={() => {
+                if (bifDragRef.current.active) {
+                  bifDragRef.current.active = false;
+                  setBifSelBox(null);
+                }
+              }}
+            >
               <canvas ref={bifCanvasRef} className="sim-canvas" />
             </div>
           </div>

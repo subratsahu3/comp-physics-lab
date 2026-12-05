@@ -37,6 +37,12 @@ export interface ChaosPoint3D {
   z: number;
 }
 
+export interface PoincarePoint {
+  u: number;
+  v: number;
+  time: number;
+}
+
 export interface DoublePendulumEnergy {
   kinetic: number;
   potential: number;
@@ -70,6 +76,7 @@ export interface ChaosState {
   initialEnergy: number;
   trailPrimary: ChaosPoint3D[];
   trailSecondary: ChaosPoint3D[];
+  poincarePoints: PoincarePoint[];
   telemetry: ChaosTelemetryPoint[];
 }
 
@@ -83,9 +90,78 @@ export const DEFAULT_CHAOS_PARAMS: ChaosParams = {
 };
 
 const MAX_TRAIL_LENGTH = 900;
+const MAX_POINCARE_POINTS = 500;
 const MAX_TELEMETRY_LENGTH = 400;
 const STATE_BOUND = 500;
 const ANGULAR_VEL_BOUND = 120;
+const TWO_PI = 2 * Math.PI;
+
+export function wrapAnglePi(angle: number): number {
+  if (!Number.isFinite(angle)) return 0;
+  let a = ((angle + Math.PI) % TWO_PI + TWO_PI) % TWO_PI - Math.PI;
+  if (a <= -Math.PI) a += TWO_PI;
+  return a;
+}
+
+/**
+ * Detects an upward Poincaré plane crossing between two consecutive integration states:
+ * - Lorenz: z = rho - 1 with dz/dt > 0 -> returns (x, y)
+ * - Rössler: y = 0 with dy/dt > 0 -> returns (x, z)
+ * - Double Pendulum: theta2 ≡ 0 (mod 2π) with omega2 > 0 -> returns (wrap(theta1), omega1)
+ */
+export function detectPoincareCrossing(
+  system: ChaosSystemType,
+  prev: readonly number[],
+  curr: readonly number[],
+  time: number,
+  params: ChaosParams,
+): PoincarePoint | null {
+  if (system === 'lorenz') {
+    const zPlane = params.lorenz.rho - 1;
+    if (prev[2] < zPlane && curr[2] >= zPlane) {
+      const f = clampFinite(safeDiv(zPlane - prev[2], curr[2] - prev[2], 0.5), 0, 1, 0.5);
+      const u = prev[0] + f * (curr[0] - prev[0]);
+      const v = prev[1] + f * (curr[1] - prev[1]);
+      if (Number.isFinite(u) && Number.isFinite(v)) {
+        return { u, v, time };
+      }
+    }
+    return null;
+  }
+
+  if (system === 'rossler') {
+    if (prev[1] < 0 && curr[1] >= 0) {
+      const f = clampFinite(safeDiv(-prev[1], curr[1] - prev[1], 0.5), 0, 1, 0.5);
+      const u = prev[0] + f * (curr[0] - prev[0]);
+      const v = prev[2] + f * (curr[2] - prev[2]);
+      if (Number.isFinite(u) && Number.isFinite(v)) {
+        return { u, v, time };
+      }
+    }
+    return null;
+  }
+
+  // Double Pendulum: theta2 = 0 (mod 2pi) with omega2 > 0
+  if (curr[2] > prev[2] && (prev[3] > 0 || curr[3] > 0)) {
+    const kPrev = Math.floor(prev[2] / TWO_PI);
+    const kCurr = Math.floor(curr[2] / TWO_PI);
+    if (kCurr > kPrev) {
+      const targetTheta2 = kCurr * TWO_PI;
+      const f = clampFinite(
+        safeDiv(targetTheta2 - prev[2], curr[2] - prev[2], 0.5),
+        0,
+        1,
+        0.5,
+      );
+      const theta1 = wrapAnglePi(prev[0] + f * (curr[0] - prev[0]));
+      const omega1 = prev[1] + f * (curr[1] - prev[1]);
+      if (Number.isFinite(theta1) && Number.isFinite(omega1)) {
+        return { u: theta1, v: omega1, time };
+      }
+    }
+  }
+  return null;
+}
 
 export function sanitizeChaosParams(params: ChaosParams): ChaosParams {
   return {
@@ -327,6 +403,7 @@ export function createInitialChaosState(rawParams: ChaosParams): ChaosState {
     initialEnergy,
     trailPrimary: [p3],
     trailSecondary: [s3],
+    poincarePoints: [],
     telemetry: [
       {
         time: 0,
@@ -371,18 +448,31 @@ export function stepChaosState(
 
   const trailPrimary = state.trailPrimary.slice();
   const trailSecondary = state.trailSecondary.slice();
+  const poincarePoints = state.poincarePoints.slice();
   const telemetry = state.telemetry.slice();
 
   const count = Math.max(1, Math.min(50, Math.floor(substeps)));
   const renormInterval = 8;
 
   for (let k = 0; k < count; k++) {
+    const prevPrimary = primary;
     primary = rk4Step(primary, params.dt, deriv, params.system);
     secondary = rk4Step(secondary, params.dt, deriv, params.system);
     benettinShadow = rk4Step(benettinShadow, params.dt, deriv, params.system);
     time += params.dt;
     steps += 1;
     lyapunovTime += params.dt;
+
+    const crossing = detectPoincareCrossing(
+      params.system,
+      prevPrimary,
+      primary,
+      time,
+      params,
+    );
+    if (crossing) {
+      poincarePoints.push(crossing);
+    }
 
     if (steps % renormInterval === 0) {
       const dist = euclideanNormDiff(benettinShadow, primary);
@@ -409,6 +499,9 @@ export function stepChaosState(
   }
   if (trailSecondary.length > MAX_TRAIL_LENGTH) {
     trailSecondary.splice(0, trailSecondary.length - MAX_TRAIL_LENGTH);
+  }
+  if (poincarePoints.length > MAX_POINCARE_POINTS) {
+    poincarePoints.splice(0, poincarePoints.length - MAX_POINCARE_POINTS);
   }
 
   const rawSeparation = Math.max(1e-15, euclideanNormDiff(secondary, primary));
@@ -448,6 +541,7 @@ export function stepChaosState(
     initialEnergy: state.initialEnergy,
     trailPrimary,
     trailSecondary,
+    poincarePoints,
     telemetry,
   };
 }
@@ -472,11 +566,11 @@ export function computeLogisticBifurcation(
   transient = 200,
   samples = 48,
 ): LogisticBifurcationResult {
-  const safeRMin = clampFinite(rMin, 0.1, 3.99, 2.5);
-  const safeRMax = clampFinite(rMax, safeRMin + 0.01, 4.0, 4.0);
-  const steps = Math.max(20, Math.min(600, Math.floor(rSteps)));
-  const trans = Math.max(50, Math.min(500, Math.floor(transient)));
-  const samp = Math.max(8, Math.min(120, Math.floor(samples)));
+  const safeRMin = clampFinite(rMin, 0.1, 3.9999, 2.5);
+  const safeRMax = clampFinite(rMax, safeRMin + 1e-4, 4.0, 4.0);
+  const steps = Math.max(20, Math.min(900, Math.floor(rSteps)));
+  const trans = Math.max(50, Math.min(800, Math.floor(transient)));
+  const samp = Math.max(8, Math.min(160, Math.floor(samples)));
 
   const total = steps * samp;
   const rValues = new Float32Array(total);
