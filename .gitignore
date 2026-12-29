@@ -12,3 +12,8 @@ dist/
 *.log
 .vscode/
 .idea/
+
+# Security & cache hygiene
+__pycache__/
+*.py[cod]
+security-artifacts/
